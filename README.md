@@ -1,32 +1,25 @@
 # 🎯 AI Resume Interviewer
 
-A Streamlit application that conducts a strict-but-fair technical interview tailored to your resume using Google's Gemini API (`google-genai`).
+A Streamlit application that conducts a strict-but-fair technical interview tailored to your resume using the **free Groq API** (`https://api.groq.com/openai/v1`) via the official `openai` Python SDK, with optional **offline voice answers** powered by local `faster-whisper` (no speech API key required).
 
 ## Features
 
 - **Resume Parsing (`pdfplumber` & `python-docx`)**: Upload a `.pdf` or `.docx` resume and extract clean text (including DOCX tables), with error handling for corrupted, encrypted, empty, or image-only files.
-- **8 Resume-Grounded Questions**: Generates 8 probing questions tailored to your listed **skills**, **projects**, and **experience**.
-- **One-by-One Interview Flow**: Presents one question at a time, preserves session state across reruns, and validates against empty answers.
-- **Structured JSON Evaluation**: After each answer, evaluates your response strictly but fairly and returns structured JSON:
-  ```json
-  {
-    "score": 0,
-    "what_was_right": "...",
-    "what_was_missing": "...",
-    "how_to_improve": "...",
-    "ideal_answer": "..."
-  }
-  ```
+- **Free Groq LLM Backend (`openai/gpt-oss-120b`)**: Uses the `openai` SDK pointed at `https://api.groq.com/openai/v1` with `GROQ_API_KEY` loaded from `.env`, automatically listing active models from your Groq account and falling back if a configured model is deprecated.
+- **Resilient Single Helper (`call_groq`)**: Handles JSON mode (`response_format={"type": "json_object"}`), retries once on JSON parse failure, and waits a few seconds before retrying once if Groq returns a `429` rate-limit error.
+- **Token & Speed Optimization**: Trims resume text to 3,000 words (and keeps evaluation/report prompts compact), generates all 8 questions in one API call (`temperature=0.7`), and streams evaluation feedback (`temperature=0.3`).
+- **Local Voice Input (`faster-whisper`)**: Record answers directly in the browser and transcribe locally on CPU (`int8`) with zero API keys, or type answers directly.
 - **Final Debrief Report**: Calculates your average score, highlights strengths and weak topics, builds a short actionable study plan, and lets you download the full report as Markdown.
 
 ## Project Structure
 
-- `app.py` — Streamlit UI and session-state interview flow
+- `app.py` — Streamlit UI, voice recorder integration, streaming evaluation preview, and session-state flow
 - `resume_parser.py` — PDF and DOCX text extraction and validation
-- `interviewer.py` — Gemini API client, Pydantic schemas, prompts, and scoring logic
+- `interviewer.py` — Single `call_groq()` helper, 429 backoff retry, JSON retry-once parsing, and prompt trimming
+- `speech_to_text.py` — Local `faster-whisper` audio transcription helper (offline, free)
 - `requirements.txt` — Python dependencies
-- `.env.example` — Environment variable template
-- `tests/test_app.py` — Unit tests for resume parsing and interview logic
+- `.env.example` — Environment variable template for `GROQ_API_KEY`
+- `tests/test_app.py` — Unit tests for resume parsing, Groq 429/JSON retries, trimming, and speech-to-text
 
 ## Setup & Run Instructions
 
@@ -50,9 +43,10 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 3. Configure your `.env` file
+### 3. Get a free Groq API key and configure `.env`
 
-Copy `.env.example` to `.env` and add your Gemini API key:
+1. Visit https://console.groq.com/keys and create a free API key.
+2. Copy `.env.example` to `.env`:
 
 **Windows (PowerShell):**
 ```powershell
@@ -64,12 +58,12 @@ Copy-Item .env.example .env
 cp .env.example .env
 ```
 
-Edit `.env`:
+3. Edit `.env` and add your key:
 ```env
-GEMINI_API_KEY=your_actual_gemini_api_key
+GROQ_API_KEY=gsk_your_actual_groq_api_key
 ```
 
-*(Optional)* You can also set `GEMINI_MODEL` in `.env` (defaults to `gemini-4-hydrogen`, and can also be switched in the sidebar before starting).
+*(Optional)* You can override `GROQ_MODEL` (defaults to `openai/gpt-oss-120b`) or `WHISPER_MODEL` (defaults to `base`) in `.env`.
 
 ### 4. Run the Streamlit app
 
