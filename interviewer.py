@@ -1,247 +1,431 @@
-"""Gemini API client, schemas, and strict-but-fair interview logic."""
+"""LLM client and interview logic using the free Groq API via the OpenAI SDK."""
 
 from __future__ import annotations
 
 import json
 import os
-from typing import Literal
+import re
+import time
+from typing import Any, Callable
 
 from dotenv import load_dotenv
-from google import genai
-from google.genai import types
-from pydantic import BaseModel, Field, ValidationError
+from openai import (
+    APIConnectionError,
+    APIError,
+    APITimeoutError,
+    AuthenticationError,
+    NotFoundError,
+    OpenAI,
+    RateLimitError,
+)
 
-DEFAULT_MODEL = "gemini-4-hydrogen"
-AVAILABLE_MODELS = [
-    "gemini-4-hydrogen",
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
+load_dotenv(override=False)
+
+# --- Groq Configuration ---
+GROQ_MODEL = os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b"
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+
+PREFERRED_FALLBACK_MODELS = [
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
 ]
+EXCLUDED_MODEL_SUBSTRINGS = ("whisper", "tts", "orpheus", "guard", "safeguard", "playai")
+
+REQUEST_TIMEOUT = 30.0
+RATE_LIMIT_WAIT_SECONDS = 4.0
+MAX_RESUME_WORDS = 3000
+QUESTION_TEMPERATURE = 0.7
+EVALUATION_TEMPERATURE = 0.3
 NUM_QUESTIONS = 8
+
+STRICT_INTERVIEWER_SYSTEM_PROMPT = (
+    "You are a strict, fair senior technical interviewer. "
+    "Ground every question and evaluation in the candidate's resume. "
+    "Do not reward buzzwords without specifics, trade-offs, or metrics. "
+    "Respond strictly in valid JSON when JSON output is requested."
+)
 
 
 class InterviewerError(Exception):
-    """Raised when configuration or Gemini API calls fail."""
+    """Raised when Groq configuration, API calls, or JSON parsing fail."""
 
 
-class InterviewQuestion(BaseModel):
-    """Single generated interview question tied to the candidate's resume."""
-
-    question: str = Field(
-        description="The interview question tailored to the candidate's resume."
-    )
-    topic: str = Field(
-        description="Specific skill, project, or experience area being tested."
-    )
-    category: Literal["Skills", "Projects", "Experience"] = Field(
-        description="Resume section this question focuses on."
-    )
+def _trim_resume_words(resume_text: str, max_words: int = MAX_RESUME_WORDS) -> str:
+    """Trim resume text to at most max_words to stay fast and save tokens."""
+    words = (resume_text or "").split()
+    if len(words) <= max_words:
+        return " ".join(words)
+    trimmed = " ".join(words[:max_words])
+    return f"{trimmed}\n[Resume truncated to {max_words} words]"
 
 
-class InterviewQuestionSet(BaseModel):
-    """Structured set of 8 tailored interview questions."""
-
-    candidate_summary: str = Field(
-        description="Brief 2-sentence summary of the candidate's profile."
-    )
-    questions: list[InterviewQuestion] = Field(
-        description="Exactly 8 interview questions covering skills, projects, and experience."
-    )
-
-
-class AnswerEvaluation(BaseModel):
-    """Strict-but-fair JSON evaluation returned after each answer."""
-
-    score: int = Field(
-        ge=0,
-        le=10,
-        description="Integer score from 0 to 10 using strict-but-fair grading.",
-    )
-    what_was_right: str = Field(
-        description="Specific strengths and accurate points in the candidate's answer."
-    )
-    what_was_missing: str = Field(
-        description="Key technical details, edge cases, metrics, or reasoning left out."
-    )
-    how_to_improve: str = Field(
-        description="Concrete, actionable advice to raise this answer to a 9 or 10."
-    )
-    ideal_answer: str = Field(
-        description="Concise model answer demonstrating senior-level clarity and depth."
-    )
+def _strip_code_fences(raw_text: str) -> str:
+    """Remove <think> blocks and markdown code fences around JSON output."""
+    text = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL).strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
 
 
-class FinalReportInsights(BaseModel):
-    """Synthesized end-of-interview feedback and study plan."""
+def fetch_available_groq_models() -> list[str]:
+    """Query Groq /models and return available chat-capable model IDs."""
+    try:
+        api_key = load_groq_api_key()
+        client = OpenAI(
+            api_key=api_key,
+            base_url=GROQ_BASE_URL,
+            timeout=10.0,
+        )
+        response = client.models.list()
+    except Exception:
+        return []
 
-    weak_topics: list[str] = Field(
-        description="3 to 5 specific topics where the candidate struggled or lacked depth."
-    )
-    strengths: list[str] = Field(
-        description="3 to 5 clear strengths demonstrated during the interview."
-    )
-    study_plan: list[str] = Field(
-        description="4 to 6 actionable, short study plan items prioritized by impact."
-    )
+    chat_models = [
+        m.id
+        for m in getattr(response, "data", [])
+        if getattr(m, "id", None)
+        and not any(bad in m.id.lower() for bad in EXCLUDED_MODEL_SUBSTRINGS)
+    ]
+
+    # Put preferred production models first while preserving remaining models.
+    ordered: list[str] = []
+    for preferred in PREFERRED_FALLBACK_MODELS:
+        if preferred in chat_models:
+            ordered.append(preferred)
+    for model_id in sorted(chat_models):
+        if model_id not in ordered:
+            ordered.append(model_id)
+    return ordered
 
 
-STRICT_INTERVIEWER_SYSTEM_PROMPT = """You are a senior technical interviewer conducting a realistic, high-bar interview based strictly on the candidate's resume.
-Your demeanor is strict, analytical, and fair:
-- Never inflate scores for vague buzzwords, name-dropping, or surface-level summaries.
-- Reward concrete reasoning, trade-offs, system/implementation specifics, measurable impact, and honesty about limitations.
-- Ground every question and evaluation in what the candidate actually claims on their resume."""
-
-
-def load_api_key() -> str:
-    """Load the Gemini API key from .env / environment variables."""
+def load_groq_api_key() -> str:
+    """Load GROQ_API_KEY from .env / environment variables."""
     load_dotenv(override=False)
-    api_key = (
-        os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
-    ).strip()
+    api_key = (os.getenv("GROQ_API_KEY") or "").strip()
     if not api_key:
         raise InterviewerError(
-            "Missing API key. Add GEMINI_API_KEY=your_key_here to a .env file in "
-            "the project root and restart or reload the app."
+            "Missing GROQ_API_KEY. Add GROQ_API_KEY=your_key_here to a .env file "
+            "in the project root and reload the app."
         )
     return api_key
 
 
-def get_default_model() -> str:
-    """Return the configured Gemini model name from .env or default."""
-    load_dotenv(override=False)
-    env_model = (os.getenv("GEMINI_MODEL") or "").strip()
-    return env_model if env_model else DEFAULT_MODEL
+def _friendly_groq_error(exc: Exception) -> str:
+    """Map OpenAI SDK exceptions to clear, user-friendly Groq error messages."""
+    if isinstance(exc, RateLimitError):
+        return (
+            "Groq rate limit reached (429). Waited and retried once, but the "
+            "limit is still active—please wait a few seconds and try again."
+        )
+    if isinstance(exc, APITimeoutError):
+        return f"Groq request timed out after {int(REQUEST_TIMEOUT)}s. Please retry."
+    if isinstance(exc, AuthenticationError):
+        return "Groq authentication failed. Verify your GROQ_API_KEY in .env."
+    if isinstance(exc, APIConnectionError):
+        return "Could not connect to Groq API. Check your internet connection."
+    if isinstance(exc, APIError):
+        status = getattr(exc, "status_code", None)
+        if status == 429:
+            return (
+                "Groq rate limit reached (429). Waited and retried once, but the "
+                "limit is still active—please wait a few seconds and try again."
+            )
+        return f"Groq API error: {exc.message}"
+    return f"Unexpected Groq error: {exc}"
 
 
-def _create_client() -> genai.Client:
-    """Initialize the unified google-genai client with the configured API key."""
-    api_key = load_api_key()
-    return genai.Client(api_key=api_key)
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """Return True if an exception represents an HTTP 429 rate-limit error."""
+    if isinstance(exc, RateLimitError):
+        return True
+    if isinstance(exc, APIError) and getattr(exc, "status_code", None) == 429:
+        return True
+    return "429" in str(exc)
 
 
-def _parse_structured_response(response: object, schema: type[BaseModel]) -> BaseModel:
-    """Extract a validated Pydantic model from a Gemini generate_content response."""
-    parsed = getattr(response, "parsed", None)
-    if isinstance(parsed, schema):
-        return parsed
+def _is_model_not_found_error(exc: Exception) -> bool:
+    """Return True if an exception represents an HTTP 404 model_not_found error."""
+    if isinstance(exc, NotFoundError):
+        return True
+    if isinstance(exc, APIError) and getattr(exc, "status_code", None) == 404:
+        return True
+    return "model_not_found" in str(exc).lower()
 
-    raw_text = (getattr(response, "text", None) or "").strip()
-    if not raw_text:
-        raise InterviewerError("Gemini returned an empty response. Please try again.")
 
-    try:
-        data = json.loads(raw_text)
-        return schema.model_validate(data)
-    except (json.JSONDecodeError, ValidationError) as exc:
-        raise InterviewerError(
-            "Gemini returned a response that did not match the expected structure. "
-            "Please retry."
-        ) from exc
+def _pick_fallback_model(failed_model: str) -> str | None:
+    """Look up an active Groq chat model different from failed_model."""
+    available = fetch_available_groq_models()
+    for candidate in available:
+        if candidate != failed_model:
+            return candidate
+    return None
+
+
+def _extract_retry_delay(exc: Exception) -> float:
+    """Use Retry-After header when reasonable, otherwise RATE_LIMIT_WAIT_SECONDS."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if headers:
+        retry_after = headers.get("retry-after") or headers.get("Retry-After")
+        if retry_after is not None:
+            try:
+                parsed = float(retry_after)
+                if 0.5 <= parsed <= 15.0:
+                    return parsed
+            except (TypeError, ValueError):
+                pass
+    return RATE_LIMIT_WAIT_SECONDS
+
+
+def _send_completion(
+    client: OpenAI,
+    model_name: str,
+    system_prompt: str,
+    user_prompt: str,
+    json_mode: bool,
+    temperature: float,
+    stream_callback: Callable[[str], None] | None,
+) -> str:
+    """Execute a single chat completion call (streaming if callback provided)."""
+    kwargs: dict[str, Any] = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": temperature,
+    }
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
+
+    if stream_callback is not None:
+        kwargs["stream"] = True
+        chunks: list[str] = []
+        stream = client.chat.completions.create(**kwargs)
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            piece = getattr(delta, "content", None) if delta else None
+            if piece:
+                chunks.append(piece)
+                stream_callback("".join(chunks))
+        return "".join(chunks).strip()
+
+    response = client.chat.completions.create(**kwargs)
+    if not response.choices or not response.choices[0].message:
+        return ""
+    return (response.choices[0].message.content or "").strip()
+
+
+def call_groq(
+    system_prompt: str,
+    user_prompt: str,
+    json_mode: bool = False,
+    temperature: float = EVALUATION_TEMPERATURE,
+    model: str | None = None,
+    stream_callback: Callable[[str], None] | None = None,
+) -> str:
+    """Call Groq via the OpenAI SDK with 429 backoff retry and JSON retry-once.
+
+    Args:
+        system_prompt: System instruction text.
+        user_prompt: User prompt text.
+        json_mode: If True, sends response_format={"type": "json_object"},
+            parses JSON safely with try/except, and retries once on parse failure.
+        temperature: Sampling temperature.
+        model: Optional model override (defaults to GROQ_MODEL).
+        stream_callback: Optional callback receiving progressive streamed text.
+    """
+    api_key = load_groq_api_key()
+    client = OpenAI(
+        api_key=api_key,
+        base_url=GROQ_BASE_URL,
+        timeout=REQUEST_TIMEOUT,
+    )
+    resolved_model = (model or GROQ_MODEL).strip() or GROQ_MODEL
+
+    json_attempts_used = 0
+    rate_limit_retried = False
+    model_fallback_used = False
+
+    while True:
+        try:
+            raw_output = _send_completion(
+                client=client,
+                model_name=resolved_model,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                json_mode=json_mode,
+                temperature=temperature,
+                stream_callback=stream_callback if json_attempts_used == 0 else None,
+            )
+        except (
+            RateLimitError,
+            NotFoundError,
+            APITimeoutError,
+            AuthenticationError,
+            APIConnectionError,
+            APIError,
+        ) as exc:
+            if _is_rate_limit_error(exc) and not rate_limit_retried:
+                rate_limit_retried = True
+                time.sleep(_extract_retry_delay(exc))
+                continue
+            if _is_model_not_found_error(exc) and not model_fallback_used:
+                model_fallback_used = True
+                fallback_model = _pick_fallback_model(resolved_model)
+                if fallback_model:
+                    resolved_model = fallback_model
+                    continue
+            raise InterviewerError(_friendly_groq_error(exc)) from exc
+        except Exception as exc:
+            raise InterviewerError(f"Groq request failed: {exc}") from exc
+
+        if not raw_output:
+            if json_attempts_used == 0:
+                json_attempts_used += 1
+                continue
+            raise InterviewerError("Groq returned an empty response. Please try again.")
+
+        if not json_mode:
+            return raw_output
+
+        cleaned_json = _strip_code_fences(raw_output)
+        try:
+            json.loads(cleaned_json)
+            return cleaned_json
+        except json.JSONDecodeError as exc:
+            if json_attempts_used == 0:
+                json_attempts_used += 1
+                continue
+            raise InterviewerError(
+                f"Groq returned invalid JSON after retry ({exc.msg}). Please try again."
+            ) from exc
 
 
 def generate_interview_questions(
     resume_text: str,
-    model: str = DEFAULT_MODEL,
-) -> InterviewQuestionSet:
-    """Generate exactly 8 tailored interview questions from the resume text."""
-    if not resume_text or not resume_text.strip():
+    model: str | None = None,
+) -> dict[str, Any]:
+    """Generate 8 tailored interview questions in a single compact API call."""
+    trimmed_resume = _trim_resume_words(resume_text, MAX_RESUME_WORDS)
+    if not trimmed_resume:
         raise InterviewerError("Cannot generate questions from an empty resume.")
 
-    prompt = (
-        f"Analyze the following resume and generate exactly {NUM_QUESTIONS} probing, "
-        "non-generic interview questions grounded in the candidate's listed skills, "
-        "projects, and work experience.\n\n"
-        "Distribution rules:\n"
-        "- Include questions across all three categories: Skills, Projects, and Experience "
-        "(only omit a category if the resume completely lacks it, otherwise cover all three).\n"
-        "- Ask specific 'how/why/trade-off/failure-mode' questions referencing actual technologies, "
-        "projects, or roles from the resume—no generic fluff like 'Tell me about yourself'.\n"
-        f"- Return exactly {NUM_QUESTIONS} questions.\n\n"
-        f"RESUME TEXT:\n{resume_text}"
+    user_prompt = (
+        f"Create {NUM_QUESTIONS} probing interview questions from this resume covering "
+        "Skills, Projects, and Experience (avoid generic fluff).\n"
+        "Return JSON:\n"
+        '{"candidate_summary": "2-sentence summary", '
+        '"questions": [{"question": "...", "topic": "...", '
+        '"category": "Skills|Projects|Experience"}]}\n\n'
+        f"RESUME:\n{trimmed_resume}"
+    )
+
+    raw_json = call_groq(
+        system_prompt=STRICT_INTERVIEWER_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        json_mode=True,
+        temperature=QUESTION_TEMPERATURE,
+        model=model,
     )
 
     try:
-        client = _create_client()
-        response = client.models.generate_content(
-            model=model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=STRICT_INTERVIEWER_SYSTEM_PROMPT,
-                response_mime_type="application/json",
-                response_schema=InterviewQuestionSet,
-                temperature=0.4,
-            ),
-        )
-        result: InterviewQuestionSet = _parse_structured_response(
-            response, InterviewQuestionSet
-        )
-    except InterviewerError:
-        raise
-    except Exception as exc:
-        raise InterviewerError(f"Failed to generate questions from Gemini: {exc}") from exc
+        payload = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise InterviewerError("Failed to parse generated questions JSON.") from exc
 
-    if len(result.questions) < NUM_QUESTIONS:
+    raw_questions = payload.get("questions")
+    if not isinstance(raw_questions, list) or len(raw_questions) < NUM_QUESTIONS:
+        count = len(raw_questions) if isinstance(raw_questions, list) else 0
         raise InterviewerError(
-            f"Expected {NUM_QUESTIONS} questions from Gemini, but received "
-            f"{len(result.questions)}. Please retry."
+            f"Expected {NUM_QUESTIONS} questions from Groq, got {count}. Please retry."
         )
 
-    if len(result.questions) > NUM_QUESTIONS:
-        result.questions = result.questions[:NUM_QUESTIONS]
+    normalized_questions: list[dict[str, str]] = []
+    for item in raw_questions[:NUM_QUESTIONS]:
+        if not isinstance(item, dict) or not str(item.get("question", "")).strip():
+            raise InterviewerError("A generated question was malformed. Please retry.")
+        category = str(item.get("category", "Skills")).strip()
+        if category not in {"Skills", "Projects", "Experience"}:
+            category = "Skills"
+        normalized_questions.append(
+            {
+                "question": str(item["question"]).strip(),
+                "topic": str(item.get("topic") or "General").strip(),
+                "category": category,
+            }
+        )
 
-    return result
+    return {
+        "candidate_summary": str(payload.get("candidate_summary") or "").strip(),
+        "questions": normalized_questions,
+    }
 
 
 def evaluate_answer(
     resume_text: str,
-    question: InterviewQuestion,
+    question: dict[str, str],
     user_answer: str,
-    model: str = DEFAULT_MODEL,
-) -> AnswerEvaluation:
-    """Evaluate a candidate's answer and return structured JSON feedback."""
+    model: str | None = None,
+    stream_callback: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a candidate answer strictly but fairly and return structured JSON."""
     cleaned_answer = (user_answer or "").strip()
     if not cleaned_answer:
         raise ValueError("Answer cannot be empty.")
 
-    prompt = (
-        "Evaluate the candidate's interview answer strictly but fairly.\n\n"
-        "Scoring Rubric (0-10):\n"
-        "- 0-2: Incorrect, evasive, nonsensical, or completely misses the question.\n"
-        "- 3-4: Very superficial or buzzword-heavy; lacks technical accuracy or specifics.\n"
-        "- 5-6: Partially correct core idea, but misses key trade-offs, depth, or concrete evidence.\n"
-        "- 7-8: Solid, accurate answer with good technical reasoning and minor omissions.\n"
-        "- 9-10: Exceptional, precise, well-structured answer covering trade-offs, edge cases, and impact.\n\n"
-        f"Question Category: {question.category}\n"
-        f"Topic: {question.topic}\n"
-        f"Question: {question.question}\n\n"
-        f"Candidate's Answer:\n{cleaned_answer}\n\n"
-        f"Candidate Resume Context (for fact-checking relevance):\n{resume_text[:8000]}"
+    trimmed_resume = _trim_resume_words(resume_text, max_words=1200)
+
+    user_prompt = (
+        "Grade strictly but fairly (0-2 wrong/empty, 3-4 vague, 5-6 partial, "
+        "7-8 solid, 9-10 deep & precise).\n"
+        "Return JSON with exact keys:\n"
+        '{"score": 0, "what_was_right": "...", "what_was_missing": "...", '
+        '"how_to_improve": "...", "ideal_answer": "..."}\n\n'
+        f"Topic: {question.get('category', 'Skills')} - {question.get('topic', 'General')}\n"
+        f"Question: {question['question']}\n"
+        f"Answer: {cleaned_answer}\n"
+        f"Resume Context: {trimmed_resume}"
+    )
+
+    raw_json = call_groq(
+        system_prompt=STRICT_INTERVIEWER_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        json_mode=True,
+        temperature=EVALUATION_TEMPERATURE,
+        model=model,
+        stream_callback=stream_callback,
     )
 
     try:
-        client = _create_client()
-        response = client.models.generate_content(
-            model=model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=STRICT_INTERVIEWER_SYSTEM_PROMPT,
-                response_mime_type="application/json",
-                response_schema=AnswerEvaluation,
-                temperature=0.2,
-            ),
-        )
-        evaluation: AnswerEvaluation = _parse_structured_response(
-            response, AnswerEvaluation
-        )
-        evaluation.score = max(0, min(10, int(evaluation.score)))
-        return evaluation
-    except InterviewerError:
-        raise
-    except Exception as exc:
-        raise InterviewerError(f"Failed to evaluate answer with Gemini: {exc}") from exc
+        data = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise InterviewerError("Failed to parse evaluation JSON.") from exc
+
+    try:
+        score = int(round(float(data.get("score", 0))))
+    except (TypeError, ValueError):
+        score = 0
+    score = max(0, min(10, score))
+
+    return {
+        "score": score,
+        "what_was_right": str(data.get("what_was_right") or "No strengths noted.").strip(),
+        "what_was_missing": str(data.get("what_was_missing") or "No gaps noted.").strip(),
+        "how_to_improve": str(data.get("how_to_improve") or "Provide deeper specifics.").strip(),
+        "ideal_answer": str(data.get("ideal_answer") or "N/A").strip(),
+    }
 
 
-def compute_average_score(evaluations: list[dict]) -> float:
+def compute_average_score(evaluations: list[dict[str, Any]]) -> float:
     """Compute the deterministic mean score across evaluated answers."""
     if not evaluations:
         return 0.0
@@ -251,61 +435,66 @@ def compute_average_score(evaluations: list[dict]) -> float:
 
 def generate_final_report(
     resume_text: str,
-    evaluations: list[dict],
-    model: str = DEFAULT_MODEL,
-) -> dict:
+    evaluations: list[dict[str, Any]],
+    model: str | None = None,
+    stream_callback: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
     """Generate the end-of-interview report with deterministic average and LLM insights."""
     if not evaluations:
         raise InterviewerError("No evaluated answers available to build a final report.")
 
     average_score = compute_average_score(evaluations)
+    trimmed_resume = _trim_resume_words(resume_text, max_words=800)
 
     transcript_lines: list[str] = []
     for idx, item in enumerate(evaluations, start=1):
         ev = item["evaluation"]
         transcript_lines.append(
-            f"Q{idx} [{item['category']} - {item['topic']}]: {item['question']}\n"
-            f"Candidate Answer: {item['answer']}\n"
-            f"Score: {ev['score']}/10\n"
-            f"What was right: {ev['what_was_right']}\n"
-            f"What was missing: {ev['what_was_missing']}\n"
+            f"Q{idx} [{item['category']}/{item['topic']}] ({ev['score']}/10): {item['question']}\n"
+            f"Right: {ev['what_was_right']} | Missing: {ev['what_was_missing']}"
         )
-    transcript = "\n---\n".join(transcript_lines)
+    transcript = "\n".join(transcript_lines)
 
-    prompt = (
-        "Based on the complete interview transcript and per-question evaluations below, "
-        "produce a strict, realistic final debrief.\n"
-        "- Identify specific weak topics evidenced by low scores or missing details.\n"
-        "- Identify genuine strengths evidenced by strong answers.\n"
-        "- Provide a short, high-impact study plan tailored to close the candidate's exact gaps.\n\n"
-        f"Average Score: {average_score}/10\n\n"
-        f"Resume Summary Context:\n{resume_text[:5000]}\n\n"
-        f"Interview Transcript:\n{transcript}"
+    user_prompt = (
+        f"Average Score: {average_score}/10.\n"
+        "Return JSON with 3-5 items each for weak_topics & strengths, and 4-6 items for study_plan:\n"
+        '{"weak_topics": ["..."], "strengths": ["..."], "study_plan": ["..."]}\n\n'
+        f"Resume: {trimmed_resume}\n\n"
+        f"Transcript:\n{transcript}"
+    )
+
+    raw_json = call_groq(
+        system_prompt=STRICT_INTERVIEWER_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        json_mode=True,
+        temperature=EVALUATION_TEMPERATURE,
+        model=model,
+        stream_callback=stream_callback,
     )
 
     try:
-        client = _create_client()
-        response = client.models.generate_content(
-            model=model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=STRICT_INTERVIEWER_SYSTEM_PROMPT,
-                response_mime_type="application/json",
-                response_schema=FinalReportInsights,
-                temperature=0.3,
-            ),
-        )
-        insights: FinalReportInsights = _parse_structured_response(
-            response, FinalReportInsights
-        )
-    except InterviewerError:
-        raise
-    except Exception as exc:
-        raise InterviewerError(f"Failed to generate final report: {exc}") from exc
+        insights = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise InterviewerError("Failed to parse final report JSON.") from exc
+
+    def _to_str_list(value: Any, fallback: str) -> list[str]:
+        if isinstance(value, list):
+            items = [str(x).strip() for x in value if str(x).strip()]
+            if items:
+                return items
+        if isinstance(value, str) and value.strip():
+            return [value.strip()]
+        return [fallback]
 
     return {
         "average_score": average_score,
-        "weak_topics": insights.weak_topics,
-        "strengths": insights.strengths,
-        "study_plan": insights.study_plan,
+        "weak_topics": _to_str_list(
+            insights.get("weak_topics"), "Needs deeper coverage across core topics."
+        ),
+        "strengths": _to_str_list(
+            insights.get("strengths"), "Completed all interview questions."
+        ),
+        "study_plan": _to_str_list(
+            insights.get("study_plan"), "Review weak topics and practice concrete examples."
+        ),
     }
