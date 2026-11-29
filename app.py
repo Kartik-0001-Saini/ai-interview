@@ -2,23 +2,31 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
+import re
 
 import streamlit as st
 
 from interviewer import (
-    AVAILABLE_MODELS,
+    GROQ_MODEL,
     NUM_QUESTIONS,
     InterviewerError,
-    InterviewQuestion,
     compute_average_score,
     evaluate_answer,
+    fetch_available_groq_models,
     generate_final_report,
     generate_interview_questions,
-    get_default_model,
-    load_api_key,
+    load_groq_api_key,
 )
 from resume_parser import ResumeParseError, extract_resume_text
+from speech_to_text import (
+    WHISPER_MODEL_SIZE,
+    SpeechToTextError,
+    is_whisper_available,
+    load_whisper_model,
+    transcribe_audio_bytes,
+)
 
 st.set_page_config(
     page_title="AI Resume Interviewer",
@@ -55,21 +63,27 @@ CUSTOM_CSS = """
         background: rgba(16, 185, 129, 0.14);
         color: #10B981;
     }
-    .feedback-box {
-        border: 1px solid rgba(128, 128, 128, 0.25);
-        border-radius: 0.6rem;
-        padding: 1rem 1.2rem;
-        margin-bottom: 0.85rem;
-    }
 </style>
 """
+
+
+@st.cache_resource(show_spinner="Loading local faster-whisper speech model...")
+def _get_cached_whisper_model(model_size: str):
+    """Cache the local faster-whisper model across Streamlit reruns."""
+    return load_whisper_model(model_size)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _get_cached_groq_models() -> list[str]:
+    """Fetch and cache active chat models from the user's Groq account."""
+    return fetch_available_groq_models()
 
 
 def init_session_state() -> None:
     """Initialize all session state keys used by the interview flow."""
     defaults = {
         "stage": "upload",  # "upload" | "interview" | "report"
-        "selected_model": get_default_model(),
+        "groq_model": GROQ_MODEL,
         "uploaded_file_sig": None,
         "parse_error": None,
         "resume_filename": "",
@@ -94,9 +108,8 @@ def reset_interview(keep_resume: bool = False) -> None:
     st.session_state.evaluations = []
     st.session_state.final_report = None
 
-    # Clean up per-question answer input widgets from previous runs.
     for key in list(st.session_state.keys()):
-        if str(key).startswith("answer_input_"):
+        if str(key).startswith(("answer_input_", "audio_input_", "last_audio_sig_")):
             del st.session_state[key]
 
     if not keep_resume:
@@ -117,32 +130,71 @@ def _score_band(score: float) -> tuple[str, str]:
     return "Needs Work", "error"
 
 
-def _check_api_key_configured() -> bool:
-    """Verify API key presence without exposing its value."""
+def _check_groq_key() -> bool:
+    """Verify GROQ_API_KEY is configured in .env without exposing it."""
     try:
-        load_api_key()
+        load_groq_api_key()
         return True
     except InterviewerError as exc:
         st.error(str(exc))
         return False
 
 
+def _extract_stream_preview(partial_json: str) -> str:
+    """Render partial JSON fields as readable live streaming feedback."""
+    field_labels = [
+        ("what_was_right", "What Was Right"),
+        ("what_was_missing", "What Was Missing"),
+        ("how_to_improve", "How to Improve"),
+        ("ideal_answer", "Ideal Answer"),
+    ]
+    lines: list[str] = []
+    score_match = re.search(r'"score"\s*:\s*(\d+)', partial_json)
+    if score_match:
+        lines.append(f"**Score:** {score_match.group(1)} / 10")
+
+    for key, label in field_labels:
+        match = re.search(rf'"{key}"\s*:\s*"((?:\\.|[^"\\])*)', partial_json)
+        if match:
+            text = match.group(1).replace('\\"', '"').replace("\\n", "\n")
+            if text:
+                lines.append(f"**{label}:** {text}")
+
+    return "\n\n".join(lines) if lines else "Streaming evaluation..."
+
+
 def _render_sidebar() -> None:
-    """Render interview status, model selector, and reset controls."""
+    """Render Groq model configuration, STT status, progress, and reset button."""
     with st.sidebar:
         st.header("🎯 AI Resume Interviewer")
-        st.caption("Strict, realistic technical screening tailored to your resume.")
+        st.caption("Powered by Groq API · Local faster-whisper STT")
 
-        model_options = list(AVAILABLE_MODELS)
-        if st.session_state.selected_model not in model_options:
-            model_options.insert(0, st.session_state.selected_model)
+        live_models = _get_cached_groq_models()
+        if live_models:
+            if st.session_state.groq_model not in live_models:
+                st.session_state.groq_model = live_models[0]
+            st.session_state.groq_model = st.selectbox(
+                "Groq Model",
+                options=live_models,
+                index=live_models.index(st.session_state.groq_model),
+                disabled=(st.session_state.stage != "upload"),
+                help="Live chat models available on your Groq API key.",
+            )
+        else:
+            st.session_state.groq_model = (
+                st.text_input(
+                    "Groq Model",
+                    value=st.session_state.groq_model,
+                    disabled=(st.session_state.stage != "upload"),
+                    help=f"Configured via GROQ_MODEL (default: {GROQ_MODEL}).",
+                ).strip()
+                or GROQ_MODEL
+            )
 
-        st.session_state.selected_model = st.selectbox(
-            "Gemini Model",
-            options=model_options,
-            index=model_options.index(st.session_state.selected_model),
-            disabled=(st.session_state.stage != "upload"),
-            help="Set GEMINI_MODEL in .env to change the default model.",
+        whisper_ok = is_whisper_available()
+        st.caption(
+            f"Voice STT (`faster-whisper`): "
+            f"{'Ready (offline, free)' if whisper_ok else 'Not installed (typing enabled)'}"
         )
 
         st.divider()
@@ -172,12 +224,12 @@ def _render_upload_stage() -> None:
     """Render resume upload, text extraction, validation, and interview launch."""
     st.title("🎯 AI Resume Interviewer")
     st.write(
-        "Upload your resume (PDF or DOCX). Gemini will generate **8 targeted interview "
-        "questions** based on your skills, projects, and experience, evaluate each "
-        "answer strictly but fairly, and produce a personalized study plan."
+        "Upload your resume (PDF or DOCX). Groq generates **8 targeted interview "
+        "questions** based on your skills, projects, and experience, evaluates each "
+        "answer strictly but fairly, and builds a personalized study plan."
     )
 
-    api_ok = _check_api_key_configured()
+    api_ok = _check_groq_key()
 
     uploaded_file = st.file_uploader(
         "Upload your resume",
@@ -214,9 +266,7 @@ def _render_upload_stage() -> None:
 
     resume_text = st.session_state.resume_text
     word_count = len(resume_text.split())
-    st.success(
-        f"Loaded **{uploaded_file.name}** ({word_count:,} words extracted)."
-    )
+    st.success(f"Loaded **{uploaded_file.name}** ({word_count:,} words extracted).")
 
     with st.expander("Preview extracted resume text"):
         st.text_area(
@@ -233,18 +283,18 @@ def _render_upload_stage() -> None:
         use_container_width=True,
         disabled=not api_ok,
     ):
-        with st.spinner("Analyzing your resume and crafting 8 tough questions..."):
+        with st.spinner("Generating 8 tailored interview questions via Groq..."):
             try:
                 question_set = generate_interview_questions(
                     resume_text=resume_text,
-                    model=st.session_state.selected_model,
+                    model=st.session_state.groq_model,
                 )
             except InterviewerError as exc:
                 st.error(str(exc))
                 return
 
-        st.session_state.candidate_summary = question_set.candidate_summary
-        st.session_state.questions = [q.model_dump() for q in question_set.questions]
+        st.session_state.candidate_summary = question_set["candidate_summary"]
+        st.session_state.questions = question_set["questions"]
         st.session_state.current_index = 0
         st.session_state.evaluations = []
         st.session_state.final_report = None
@@ -261,8 +311,7 @@ def _render_evaluation_feedback(evaluation: dict) -> None:
     with col1:
         st.metric("Score", f"{score} / 10")
     with col2:
-        banner_fn = getattr(st, status)
-        banner_fn(f"**Verdict: {label}** — Strict-but-fair evaluation complete.")
+        getattr(st, status)(f"**Verdict: {label}** — Strict-but-fair evaluation complete.")
 
     st.markdown("#### Detailed Feedback")
     st.success(f"**What Was Right**\n\n{evaluation['what_was_right']}")
@@ -277,8 +326,45 @@ def _render_evaluation_feedback(evaluation: dict) -> None:
         st.json(evaluation)
 
 
+def _handle_voice_input(idx: int) -> None:
+    """Capture optional microphone audio and transcribe locally via faster-whisper."""
+    if not is_whisper_available():
+        return
+
+    audio_file = st.audio_input(
+        "Optional: Record your answer (transcribed locally via faster-whisper, no API key)",
+        key=f"audio_input_{idx}",
+    )
+    if audio_file is None:
+        return
+
+    audio_bytes = audio_file.getvalue()
+    audio_sig = hashlib.sha256(audio_bytes).hexdigest()
+    sig_key = f"last_audio_sig_{idx}"
+    answer_key = f"answer_input_{idx}"
+
+    if st.session_state.get(sig_key) == audio_sig:
+        return
+
+    with st.spinner("Transcribing audio locally with faster-whisper..."):
+        try:
+            whisper_model = _get_cached_whisper_model(WHISPER_MODEL_SIZE)
+            transcript = transcribe_audio_bytes(audio_bytes, whisper_model)
+        except SpeechToTextError as exc:
+            st.warning(str(exc))
+            st.session_state[sig_key] = audio_sig
+            return
+
+    existing = (st.session_state.get(answer_key) or "").strip()
+    st.session_state[answer_key] = (
+        f"{existing}\n{transcript}".strip() if existing else transcript
+    )
+    st.session_state[sig_key] = audio_sig
+    st.success("Audio transcribed into the answer box below. Review or edit before submitting.")
+
+
 def _render_interview_stage() -> None:
-    """Render one question at a time, capture answer, and show evaluation."""
+    """Render one question at a time, capture typed/voice answer, and stream evaluation."""
     questions = st.session_state.questions
     idx = st.session_state.current_index
     total = len(questions)
@@ -315,12 +401,14 @@ def _render_interview_stage() -> None:
     already_evaluated = len(st.session_state.evaluations) > idx
 
     if not already_evaluated:
+        _handle_voice_input(idx)
+
         answer = st.text_area(
             "Your Answer",
             key=f"answer_input_{idx}",
             height=190,
             placeholder=(
-                "Explain your reasoning clearly. Include architecture choices, "
+                "Type your answer or record audio above. Include architecture choices, "
                 "trade-offs, metrics, or edge cases where relevant..."
             ),
         )
@@ -328,30 +416,37 @@ def _render_interview_stage() -> None:
         if st.button("Submit Answer", type="primary", use_container_width=True):
             if not answer or not answer.strip():
                 st.warning(
-                    "Your answer is empty. Please type a thoughtful response before submitting."
+                    "Your answer is empty. Please type or record a response before submitting."
                 )
                 return
 
-            with st.spinner("Evaluating your answer..."):
+            stream_box = st.empty()
+
+            def on_stream(partial_text: str) -> None:
+                stream_box.info(_extract_stream_preview(partial_text))
+
+            with st.spinner("Evaluating your answer with Groq..."):
                 try:
-                    question_obj = InterviewQuestion(**current_q)
                     evaluation = evaluate_answer(
                         resume_text=st.session_state.resume_text,
-                        question=question_obj,
+                        question=current_q,
                         user_answer=answer.strip(),
-                        model=st.session_state.selected_model,
+                        model=st.session_state.groq_model,
+                        stream_callback=on_stream,
                     )
                 except (InterviewerError, ValueError) as exc:
+                    stream_box.empty()
                     st.error(str(exc))
                     return
 
+            stream_box.empty()
             st.session_state.evaluations.append(
                 {
                     "question": current_q["question"],
                     "topic": current_q["topic"],
                     "category": current_q["category"],
                     "answer": answer.strip(),
-                    "evaluation": evaluation.model_dump(),
+                    "evaluation": evaluation,
                 }
             )
             st.rerun()
@@ -375,7 +470,7 @@ def _render_interview_stage() -> None:
 def _build_markdown_report(report: dict, evaluations: list[dict], filename: str) -> str:
     """Format the final interview report as downloadable Markdown."""
     lines = [
-        f"# AI Resume Interviewer — Final Report",
+        "# AI Resume Interviewer — Final Report",
         f"- **Resume:** {filename}",
         f"- **Average Score:** {report['average_score']:.2f} / 10",
         "",
@@ -425,7 +520,7 @@ def _render_report_stage() -> None:
                 st.session_state.final_report = generate_final_report(
                     resume_text=st.session_state.resume_text,
                     evaluations=evaluations,
-                    model=st.session_state.selected_model,
+                    model=st.session_state.groq_model,
                 )
             except InterviewerError as exc:
                 st.error(str(exc))
